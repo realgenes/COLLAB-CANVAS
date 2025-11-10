@@ -7,9 +7,8 @@ class CanvasApp {
 
     // drawing state
     this.drawing = false;
-    this.currentStroke = null; // { id, points:[], color, size, tool }
-    this.strokes = []; // applied strokes (local + remote), stores {seq, op}
-    this.pendingLocal = {}; // local strokeId -> temporary
+    this.currentStroke = null; // { id, points:[], color, size, tool, patchBuffer:[] }
+    this.strokes = []; // applied strokes (local + remote), stores {seq, userId, op}
 
     this.resize();
     window.addEventListener("resize", () => this.resize());
@@ -26,13 +25,14 @@ class CanvasApp {
     // remote cursors: userId -> {x,y,el}
     this.cursors = {};
 
-    // smoothing threshold & throttling
+    // throttling
     this.lastEmit = 0;
     this.emitInterval = 30; // ms throttle for sending points
   }
 
   resize() {
     const rect = this.canvas.getBoundingClientRect();
+    this.ctx.setTransform(1, 0, 0, 1, 0, 0);
     this.canvas.width = rect.width * devicePixelRatio;
     this.canvas.height = rect.height * devicePixelRatio;
     this.ctx.scale(devicePixelRatio, devicePixelRatio);
@@ -66,172 +66,189 @@ class CanvasApp {
         color: this.tool === "eraser" ? "#ffffff" : this.color,
         size: this.size,
         tool: this.tool,
+        patchBuffer: [], // <-- FIX: Initialize the patch buffer
       };
-      // optimistic local draw of first point
-      this.drawStrokePart(this.currentStroke, false);
-      // send 'start' event (we treat as part of stroke)
+
+      this.redrawAll();
+
       WS.sendOp({ type: "stroke-start", stroke: this.currentStroke });
       this.lastEmit = performance.now();
     });
 
     this.canvas.addEventListener("pointermove", (e) => {
       const [x, y] = toPoint(e);
-      // always send cursor location
-      WS.sendOp({ type: "cursor", x, y });
-
+      if (this.userId) {
+        WS.sendOp({ type: "cursor", x, y });
+      }
       if (!this.drawing) return;
+
+      // Add point to both the full stroke (for optimistic render)
+      // and the patch buffer (for sending)
       this.currentStroke.points.push([x, y]);
+      this.currentStroke.patchBuffer.push([x, y]); // <-- FIX
+
+      this.redrawAll();
 
       const now = performance.now();
       if (now - this.lastEmit > this.emitInterval) {
-        // batch the recent points and send
+        if (this.currentStroke.patchBuffer.length > 0) {
+          WS.sendOp({
+            type: "stroke-patch",
+            strokeId: this.currentStroke.id,
+            points: this.currentStroke.patchBuffer, // <-- FIX: Send the buffer
+          });
+          this.currentStroke.patchBuffer = []; // <-- FIX: Clear the buffer
+        }
+        this.lastEmit = now;
+      }
+    });
+
+    const onPointerUp = () => {
+      if (!this.drawing) return;
+      this.drawing = false;
+
+      // FIX: Send any remaining points in the buffer
+      if (
+        this.currentStroke.patchBuffer &&
+        this.currentStroke.patchBuffer.length > 0
+      ) {
         WS.sendOp({
           type: "stroke-patch",
           strokeId: this.currentStroke.id,
-          points: this.currentStroke.points.slice(-8),
+          points: this.currentStroke.patchBuffer,
         });
-        this.lastEmit = now;
       }
 
-      this.drawStrokePart(this.currentStroke, true);
-    });
-
-    this.canvas.addEventListener("pointerup", (e) => {
-      if (!this.drawing) return;
-      this.drawing = false;
-      // finalize stroke
       WS.sendOp({ type: "stroke-end", stroke: this.currentStroke });
-      // locally add to stroke list (will also be added again when server echoes with seq)
       this.currentStroke = null;
-    });
+    };
 
-    // Undo / Redo handlers are wired in main.js to send control ops
+    this.canvas.addEventListener("pointerup", onPointerUp);
+    this.canvas.addEventListener("pointerleave", onPointerUp);
   }
 
-  // draw stroke or a part of it
-  drawStrokePart(stroke, isPartial) {
-    const pts = stroke.points;
-    if (pts.length < 2) return;
-
-    const ctx = this.ctx;
-    ctx.lineJoin = "round";
-    ctx.lineCap = "round";
-    ctx.lineWidth = stroke.size;
-    ctx.strokeStyle = stroke.color;
-
-    // Draw the path
-    ctx.beginPath();
-    ctx.moveTo(pts[0][0], pts[0][1]);
-    for (let i = 1; i < pts.length; i++) {
-      ctx.lineTo(pts[i][0], pts[i][1]);
-    }
-    ctx.stroke();
-  }
-
-  // full redraw from strokes array (applies tombstones)
   redrawAll() {
     const rect = this.canvas.getBoundingClientRect();
     this.ctx.clearRect(0, 0, rect.width, rect.height);
 
-    // Render all non-undone strokes
+    this.strokes.sort((a, b) => a.seq - b.seq);
+
+    const strokeMap = {};
+
+    // First pass: build stroke map
     for (const item of this.strokes) {
       const op = item.op;
-      if (op._undone) continue;
-
-      // Render any stroke-related operation that has a stroke object
-      if (op.stroke) {
-        this.renderStroke(op.stroke);
+      if (op.type === "stroke-start") {
+        strokeMap[op.stroke.id] = {
+          ...op.stroke,
+          points: [...op.stroke.points],
+          _undone: false,
+        };
+      } else if (op.type === "stroke-patch" && strokeMap[op.strokeId]) {
+        strokeMap[op.strokeId].points.push(...op.points);
       }
+    }
+
+    // Second pass: apply undo/redo
+    for (const item of this.strokes) {
+      const op = item.op;
+      if (op.type === "undo" && op.strokeId && strokeMap[op.strokeId]) {
+        strokeMap[op.strokeId]._undone = true;
+      } else if (op.type === "redo" && op.strokeId && strokeMap[op.strokeId]) {
+        strokeMap[op.strokeId]._undone = false;
+      }
+    }
+
+    // Render visible strokes
+    for (const strokeId in strokeMap) {
+      const stroke = strokeMap[strokeId];
+      if (!stroke._undone) {
+        this.renderStroke(stroke);
+      }
+    }
+
+    // Always render the current optimistic stroke on top
+    if (this.currentStroke) {
+      this.renderStroke(this.currentStroke);
     }
   }
 
   renderStroke(stroke) {
     if (!stroke || !stroke.points || stroke.points.length === 0) return;
-
     const ctx = this.ctx;
     ctx.save();
-
     if (stroke.tool === "eraser") {
       ctx.globalCompositeOperation = "destination-out";
+      ctx.strokeStyle = "#ffffff";
     } else {
       ctx.globalCompositeOperation = "source-over";
+      ctx.strokeStyle = stroke.color;
     }
-
-    ctx.strokeStyle = stroke.color;
     ctx.lineWidth = stroke.size;
     ctx.lineJoin = "round";
     ctx.lineCap = "round";
-
     ctx.beginPath();
     ctx.moveTo(stroke.points[0][0], stroke.points[0][1]);
     for (let i = 1; i < stroke.points.length; i++) {
       ctx.lineTo(stroke.points[i][0], stroke.points[i][1]);
     }
     ctx.stroke();
-
     ctx.restore();
   }
 
-  // process a server op (ordered by seq)
   applyServerOp(item) {
-    const { seq, userId, op } = item;
-   
-    // store op
+    const { userId, op } = item;
     this.strokes.push(item);
 
     if (op.type === "cursor") {
-      this.updateCursor(userId, op.x, op.y);
-    } else if (
-      op.type === "stroke" ||
-      op.type === "stroke-start" ||
-      op.type === "stroke-patch" ||
-      op.type === "stroke-end"
-    ) {
-      // For stroke operations, render the stroke if it exists and is not undone
-      if (op.stroke && !op._undone) {
-        this.renderStroke(op.stroke);
+      if (userId !== this.userId) {
+        this.updateCursor(userId, op.x, op.y);
       }
-    } else if (op.type === "undo" || op.type === "redo") {
-      // Update the _undone flag for all operations with this strokeId
-      if (op.strokeId) {
-        const shouldBeUndone = op.type === "undo";
-        for (const item of this.strokes) {
-          const itemStrokeId = item.op.stroke?.id || item.op.strokeId;
-          if (itemStrokeId === op.strokeId && item.userId === userId) {
-            item.op._undone = shouldBeUndone;
-          }
-        }
-      }
-      // Redraw all to reflect the changes
+    } else {
       this.redrawAll();
     }
   }
 
   updateCursor(userId, x, y) {
+    let user = this.usersEl.querySelector(`[data-id="${userId}"]`);
+    if (!user) return;
+    const color = user.style.color;
+
     if (!this.cursors[userId]) {
       const el = document.createElement("div");
       el.className = "cursor";
-      el.style.background = "#333";
-      el.textContent = userId;
-      el.style.left = x + "px";
-      el.style.top = y + "px";
+      el.style.background = color || "#333";
+      el.textContent = user.textContent;
       this.canvas.parentElement.appendChild(el);
       this.cursors[userId] = { el };
-    } else {
-      this.cursors[userId].el.style.left = x + "px";
-      this.cursors[userId].el.style.top = y + "px";
     }
+    this.cursors[userId].el.style.left = x + "px";
+    this.cursors[userId].el.style.top = y + "px";
   }
 
   setUserMeta(userId, color) {
     this.userId = userId;
     this.userColor = color;
-    document.getElementById("me").textContent = `You: ${userId}`;
+    const meEl = document.getElementById("me");
+    if (meEl) {
+      meEl.textContent = `You: ${userId}`;
+      meEl.style.color = color;
+    }
   }
 
   setUsersList(users) {
     this.usersEl.innerHTML = users
-      .map((u) => `<div style="color:${u.color}">${u.id}</div>`)
+      .map(
+        (u) => `<div style="color:${u.color}" data-id="${u.id}">${u.id}</div>`
+      )
       .join("");
+
+    const connectedUserIds = new Set(users.map((u) => u.id));
+    for (const userId in this.cursors) {
+      if (!connectedUserIds.has(userId)) {
+        this.cursors[userId].el.remove();
+        delete this.cursors[userId];
+      }
+    }
   }
 }

@@ -1,4 +1,4 @@
-// server/drawing-state.js
+// server/drawingState.js
 const COLORS = [
   "#e6194b",
   "#3cb44b",
@@ -18,8 +18,8 @@ class DrawingState {
     this.history = []; // ordered list of ops { seq, op }
     this.users = {}; // socketId -> { id, color }
     this.nextUserId = 1;
-    this.undoStack = []; // for global undo history (store seq of user ops)
-    this.redoStack = [];
+    this.undoStack = []; // stores strokeIds for GLOBAL undo
+    this.redoStack = []; // stores strokeIds for GLOBAL redo
   }
 
   addUser(socketId) {
@@ -43,8 +43,7 @@ class DrawingState {
   }
 
   getHistorySnapshot() {
-    // Return minimal data needed to reconstruct canvas: all stroke ops
-    // (You may compress or snapshot in production)
+    // Return minimal data needed to reconstruct canvas: all ops
     return this.history.slice();
   }
 
@@ -59,65 +58,45 @@ class DrawingState {
     };
 
     if (op.type === "undo") {
-      // Find last stroke-end by THIS user that is not undone
-      let undoneStrokeId = null;
-      for (let i = this.history.length - 1; i >= 0; i--) {
-        const candidate = this.history[i];
-        if (
-          candidate.userId === userId &&
-          !candidate.op._undone &&
-          candidate.op.type === "stroke-end"
-        ) {
-          // Found the last stroke-end, mark all operations with this strokeId as undone
-          undoneStrokeId = candidate.op.stroke?.id;
-          if (undoneStrokeId) {
-            // Mark all operations with this strokeId as undone
-            for (const item of this.history) {
-              if (item.userId === userId) {
-                const itemStrokeId = item.op.stroke?.id || item.op.strokeId;
-                if (itemStrokeId === undoneStrokeId) {
-                  item.op._undone = true;
-                }
-              }
-            }
+      // GLOBAL UNDO
+      const undoneStrokeId = this.undoStack.pop();
+      if (undoneStrokeId) {
+        this.redoStack.push(undoneStrokeId);
+        // Mark all operations with this strokeId as undone
+        for (const item of this.history) {
+          const itemStrokeId = item.op.stroke?.id || item.op.strokeId;
+          if (itemStrokeId === undoneStrokeId) {
+            item.op._undone = true;
           }
-          break;
         }
+        enriched.op.strokeId = undoneStrokeId;
       }
-      // Include the strokeId in the enriched op so clients know what to undo
-      enriched.op.strokeId = undoneStrokeId;
       this.history.push(enriched);
     } else if (op.type === "redo") {
-      // Find last undone stroke-end by THIS user
-      let redoneStrokeId = null;
-      for (let i = this.history.length - 1; i >= 0; i--) {
-        const candidate = this.history[i];
-        if (
-          candidate.userId === userId &&
-          candidate.op._undone &&
-          candidate.op.type === "stroke-end"
-        ) {
-          // Found the last undone stroke-end, mark all operations with this strokeId as not undone
-          redoneStrokeId = candidate.op.stroke?.id;
-          if (redoneStrokeId) {
-            // Mark all operations with this strokeId as not undone
-            for (const item of this.history) {
-              if (item.userId === userId) {
-                const itemStrokeId = item.op.stroke?.id || item.op.strokeId;
-                if (itemStrokeId === redoneStrokeId) {
-                  item.op._undone = false;
-                }
-              }
-            }
+      // GLOBAL REDO
+      const redoneStrokeId = this.redoStack.pop();
+      if (redoneStrokeId) {
+        this.undoStack.push(redoneStrokeId);
+        // Mark all operations with this strokeId as not undone
+        for (const item of this.history) {
+          const itemStrokeId = item.op.stroke?.id || item.op.strokeId;
+          if (itemStrokeId === redoneStrokeId) {
+            item.op._undone = false;
           }
-          break;
         }
+        enriched.op.strokeId = redoneStrokeId;
       }
-      // Include the strokeId in the enriched op so clients know what to redo
-      enriched.op.strokeId = redoneStrokeId;
       this.history.push(enriched);
     } else {
+      // Normal operation
       this.history.push(enriched);
+
+      // If this is the end of a stroke, add it to the undo stack
+      // and clear the redo stack
+      if (op.type === "stroke-end" && op.stroke?.id) {
+        this.undoStack.push(op.stroke.id);
+        this.redoStack.length = 0; // Clear redo stack on new action
+      }
     }
 
     return enriched;
